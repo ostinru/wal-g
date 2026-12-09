@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
+
+	"github.com/wal-g/tracelog"
 
 	"github.com/wal-g/wal-g/internal"
 	conf "github.com/wal-g/wal-g/internal/config"
@@ -20,9 +23,11 @@ type clusterTargetCopy struct {
 }
 
 type segmentTargets struct {
-	root  storage.Folder
-	id    int
-	names map[string]bool
+	root     storage.Folder
+	id       int
+	names    map[string]bool
+	clusters map[string]string // selected cluster backup -> segment backup
+	missing  map[string]bool
 }
 
 func (h *DeleteHandler) deleteTargetCopies(ctx context.Context, target internal.BackupObject) error {
@@ -50,7 +55,9 @@ func (h *DeleteHandler) deleteTargetCopies(ctx context.Context, target internal.
 	execution, executeCtx := errgroup.WithContext(ctx)
 	execution.SetLimit(max(1, concurrency))
 	for _, plan := range plans {
-		execution.Go(func() error { return plan.Execute(executeCtx) })
+		if plan != nil {
+			execution.Go(func() error { return plan.Execute(executeCtx) })
+		}
 	}
 	if err := execution.Wait(); err != nil {
 		return err
@@ -104,15 +111,22 @@ func addClusterSegmentTargets(ctx context.Context, root storage.Folder, cluster 
 		return err
 	}
 	for _, meta := range sentinel.Segments {
-		segment, err := backup.GetSegmentBackup(ctx, meta.BackupID, meta.ContentID)
-		if err != nil {
-			return err
+		// Segment preflight checks the recorded name and ID against the catalog
+		// on this destination before any plan executes.
+		name := meta.BackupName
+		if name == "" {
+			segment, err := backup.GetSegmentBackup(ctx, meta.BackupID, meta.ContentID)
+			if err != nil {
+				return err
+			}
+			name = segment.Name
 		}
 		key := fmt.Sprintf("%s/%d", cluster.GetStorage(), meta.ContentID)
 		if groups[key] == nil {
-			groups[key] = &segmentTargets{root, meta.ContentID, map[string]bool{}}
+			groups[key] = &segmentTargets{root: root, id: meta.ContentID, names: map[string]bool{}, clusters: map[string]string{}, missing: map[string]bool{}}
 		}
-		groups[key].names[segment.Name] = true
+		groups[key].names[name] = true
+		groups[key].clusters[cluster.GetBackupName()] = name
 	}
 	return nil
 }
@@ -130,13 +144,23 @@ func (h *DeleteHandler) prepareTargetSegments(ctx context.Context, groups map[st
 	for i, key := range keys {
 		preparation.Go(func() error {
 			group := groups[key]
-			handler, err := NewSegDeleteHandler(prepareCtx, group.root, group.id, h.args, SegDeleteTarget)
+			handler, err := newSegDeleteHandler(prepareCtx, group.root, group.id, h.args, SegDeleteTarget, group)
 			if err != nil {
 				return err
 			}
+			if len(group.missing) != 0 {
+				if err := group.checkMissing(prepareCtx); err != nil {
+					return err
+				}
+			}
 			names := make([]string, 0, len(group.names))
 			for name := range group.names {
-				names = append(names, name)
+				if !group.missing[name] {
+					names = append(names, name)
+				}
+			}
+			if len(names) == 0 {
+				return nil
 			}
 			sort.Strings(names)
 			plans[i], err = handler.(*SegDeleteTargetHandler).prepareTargets(prepareCtx, names)
@@ -144,6 +168,49 @@ func (h *DeleteHandler) prepareTargetSegments(ctx context.Context, groups map[st
 		})
 	}
 	return plans, preparation.Wait()
+}
+
+// A missing current sentinel can hide older versions or unpublished data.
+func (group *segmentTargets) checkMissing(ctx context.Context) error {
+	destination, err := multistorage.UsedStorage(group.root)
+	if err != nil {
+		return err
+	}
+	root, _, err := multistorage.PinStorage(ctx, group.root, destination)
+	if err != nil {
+		return err
+	}
+	base := root.GetSubFolder(FormatSegmentStoragePrefix(group.id)).GetSubFolder(utility.BaseBackupPath)
+	objects, _, err := storage.WithAllVersions(base).ListFolder(ctx)
+	if err != nil {
+		return err
+	}
+	for _, object := range objects {
+		key := strings.TrimLeft(object.GetName(), "/")
+		if name, ok := strings.CutSuffix(key, utility.SentinelSuffix); ok && group.missing[name] {
+			return fmt.Errorf("segment %d on %s still contains sentinel %s", group.id, destination, key)
+		}
+		if name, ok := strings.CutPrefix(key, internal.JournalPrefix); ok && group.missing[name] {
+			return fmt.Errorf("segment %d on %s still contains journal %s", group.id, destination, key)
+		}
+	}
+	for name := range group.missing {
+		exists, err := base.Exists(ctx, name+utility.SentinelSuffix)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return fmt.Errorf("segment %d on %s still contains sentinel for %s", group.id, destination, name)
+		}
+		err = storage.WalkObjects(ctx, storage.WithAllVersions(base.GetSubFolder(name)), func(obj storage.Object) error {
+			return fmt.Errorf("segment %d on %s still contains payload for %s: %s", group.id, destination, name, obj.GetName())
+		})
+		if err != nil {
+			return err
+		}
+		tracelog.InfoLogger.Printf("Segment %d backup %s already absent on %s", group.id, name, destination)
+	}
+	return nil
 }
 
 func (destination clusterTargetCopy) execute(ctx context.Context, confirmed bool) error {

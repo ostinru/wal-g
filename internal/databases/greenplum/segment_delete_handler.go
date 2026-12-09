@@ -53,9 +53,16 @@ type SegDeleteBeforeHandler struct {
 
 func NewSegDeleteHandler(ctx context.Context, rootFolder storage.Folder, contentID int, args DeleteArgs, delType SegDeleteType,
 ) (SegDeleteHandler, error) {
+	return newSegDeleteHandler(ctx, rootFolder, contentID, args, delType, nil)
+}
+
+func newSegDeleteHandler(ctx context.Context, rootFolder storage.Folder, contentID int, args DeleteArgs, delType SegDeleteType, targets *segmentTargets) (SegDeleteHandler, error) {
+	if !args.Force {
+		targets = nil
+	}
 	segFolder := rootFolder.GetSubFolder(FormatSegmentStoragePrefix(contentID))
 
-	permanentBackups, permanentWals, err := getPermanentBackupsAndWalsChecked(ctx, rootFolder, contentID)
+	permanentBackups, permanentWals, err := getPermanentBackupsAndWalsChecked(ctx, rootFolder, contentID, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -235,12 +242,12 @@ func prepareSharedCleanup(ctx context.Context, root storage.Folder, selectedBySt
 
 func GetPermanentBackupsAndWals(ctx context.Context, rootFolder storage.Folder, contentID int,
 ) (map[postgres.PermanentObject]bool, map[postgres.PermanentObject]bool) {
-	backups, wals, err := getPermanentBackupsAndWalsChecked(ctx, rootFolder, contentID)
+	backups, wals, err := getPermanentBackupsAndWalsChecked(ctx, rootFolder, contentID, nil)
 	tracelog.ErrorLogger.FatalOnError(err)
 	return backups, wals
 }
 
-func getPermanentBackupsAndWalsChecked(ctx context.Context, root storage.Folder, contentID int,
+func getPermanentBackupsAndWalsChecked(ctx context.Context, root storage.Folder, contentID int, targets *segmentTargets,
 ) (map[postgres.PermanentObject]bool, map[postgres.PermanentObject]bool, error) {
 	objects, err := internal.GetBackups(ctx, root.GetSubFolder(utility.BaseBackupPath))
 	var empty internal.NoBackupsFoundError
@@ -257,7 +264,7 @@ func getPermanentBackupsAndWalsChecked(ctx context.Context, root storage.Folder,
 		if err != nil {
 			return nil, nil, err
 		}
-		associated, err := associateProtectedSegment(ctx, selected, destination, contentID, objects, seg)
+		associated, err := associateProtectedSegment(ctx, selected, destination, contentID, objects, seg, targets)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -304,7 +311,7 @@ func loadProtectedSegment(ctx context.Context, selected storage.Folder, contentI
 }
 
 func associateProtectedSegment(ctx context.Context, selected storage.Folder, destination string, contentID int,
-	objects []internal.BackupTime, seg *deletionSegment) (map[string]bool, error) {
+	objects []internal.BackupTime, seg *deletionSegment, targets *segmentTargets) (map[string]bool, error) {
 	associated := map[string]bool{}
 	for _, item := range objects {
 		if item.StorageName != destination {
@@ -330,7 +337,19 @@ func associateProtectedSegment(ctx context.Context, selected storage.Folder, des
 				return nil, fmt.Errorf("unknown segment mapping for %s", b.Name)
 			}
 			if _, ok := seg.backups[name]; !ok {
-				return nil, fmt.Errorf("missing mapped segment backup %s", name)
+				if targets == nil || targets.clusters[b.Name] != name || cluster.IsPermanent || meta.BackupName == "" {
+					return nil, fmt.Errorf("missing mapped segment backup %s (cluster %s, segment %d, storage %s)", name, b.Name, contentID, destination)
+				}
+				// An ID pointing at another published backup is a conflict, not a completed retry.
+				if meta.BackupID != "" {
+					for _, candidate := range seg.backups {
+						if segmentDeletionID(candidate.Metadata) == meta.BackupID {
+							return nil, fmt.Errorf("segment %d backup ID %s maps to %s instead of %s", contentID, meta.BackupID, candidate.Name, name)
+						}
+					}
+				}
+				targets.missing[name] = true
+				continue
 			}
 			if err := extendSegmentProtection(ctx, selected, &cluster, meta, name, seg); err != nil {
 				return nil, err

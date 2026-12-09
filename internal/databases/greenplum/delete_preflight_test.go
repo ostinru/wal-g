@@ -24,15 +24,20 @@ import (
 
 type preflightObservedFolder struct {
 	storage.Folder
-	writes     *atomic.Int64
-	unreadable string
+	writes       *atomic.Int64
+	unreadable   string
+	failDeleteIn string
 }
 
 func (f preflightObservedFolder) GetSubFolder(n string) storage.Folder {
-	return preflightObservedFolder{f.Folder.GetSubFolder(n), f.writes, f.unreadable}
+	f.Folder = f.Folder.GetSubFolder(n)
+	return f
 }
 func (f preflightObservedFolder) DeleteObjects(ctx context.Context, objects []storage.Object) error {
 	f.writes.Add(1)
+	if f.failDeleteIn != "" && strings.HasPrefix(f.GetPath(), f.failDeleteIn) {
+		return errors.New("injected segment deletion failure")
+	}
 	return f.Folder.DeleteObjects(ctx, objects)
 }
 func (f preflightObservedFolder) PutObject(ctx context.Context, key string, r io.Reader) error {
@@ -158,4 +163,159 @@ func TestSegmentProtectionEmptyCatalogAndMissingMapping(t *testing.T) {
 	require.NoError(t, base.DeleteObjects(t.Context(), []storage.Object{storage.NewLocalObject(firstSegBackup+utility.SentinelSuffix, time.Time{}, 0)}))
 	_, err = NewSegDeleteHandler(t.Context(), populated, 0, DeleteArgs{}, SegDeleteTarget)
 	require.ErrorContains(t, err, "missing mapped segment backup")
+}
+
+func TestDeleteTargetSegmentMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		userData  map[string]string
+		legacy    bool
+		wantError string
+	}{
+		{name: "recorded name", userData: map[string]string{"id": "backup-0-segment-1", "label": "old"}},
+		{name: "legacy ID", userData: map[string]string{"id": "backup-0-segment-1"}, legacy: true},
+		{name: "conflicting ID", userData: map[string]string{"id": "other"}, wantError: "conflicting segment name/ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := preflightClusterFixture(t)
+			clusterBase := root.GetSubFolder(utility.BaseBackupPath)
+			if tc.legacy {
+				key := "backup_1" + utility.SentinelSuffix
+				var sentinel BackupSentinelDto
+				require.NoError(t, internal.FetchDto(t.Context(), clusterBase, &sentinel, key))
+				sentinel.Segments[1].BackupName = ""
+				require.NoError(t, internal.UploadDto(t.Context(), clusterBase, sentinel, key))
+			}
+			base := root.GetSubFolder(FormatSegmentStoragePrefix(1)).GetSubFolder(utility.BaseBackupPath)
+			key := firstSegBackup + "/metadata.json"
+			var meta postgres.ExtendedMetadataDto
+			require.NoError(t, internal.FetchDto(t.Context(), base, &meta, key))
+			meta.UserData = tc.userData
+			require.NoError(t, internal.UploadDto(t.Context(), base, meta, key))
+
+			var writes atomic.Int64
+			h, err := NewDeleteHandler(t.Context(), preflightObservedFolder{Folder: root, writes: &writes}, DeleteArgs{Confirmed: true})
+			require.NoError(t, err)
+			target, err := h.FindTargetByName("backup_1")
+			require.NoError(t, err)
+			err = h.deleteTargetCopies(t.Context(), target)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Zero(t, writes.Load())
+				return
+			}
+			require.NoError(t, err)
+			for id := 0; id < 2; id++ {
+				segment := root.GetSubFolder(FormatSegmentStoragePrefix(id)).GetSubFolder(utility.BaseBackupPath)
+				for name, want := range map[string]bool{firstSegBackup: false, secondSegBackup: true} {
+					exists, err := segment.Exists(t.Context(), name+utility.SentinelSuffix)
+					require.NoError(t, err)
+					require.Equal(t, want, exists)
+				}
+			}
+			exists, err := clusterBase.Exists(t.Context(), "backup_1"+utility.SentinelSuffix)
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
+}
+
+func TestDeleteTargetAlreadyAbsentSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		target    string
+		remainder string
+		force     bool
+		wantError string
+	}{
+		{name: "strict target", target: "backup_1", wantError: "missing mapped segment backup"},
+		{name: "retry after segment deletion", target: "backup_1", force: true},
+		{name: "missing segment of survivor", target: "backup_2", force: true, wantError: "missing mapped segment backup"},
+		{name: "unpublished payload", target: "backup_1", force: true, remainder: firstSegBackup + "/tar_partitions/part", wantError: "payload"},
+		{name: "remaining journal", target: "backup_1", force: true, remainder: internal.JournalPrefix + firstSegBackup, wantError: "journal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root := preflightClusterFixture(t)
+			base := root.GetSubFolder(FormatSegmentStoragePrefix(0)).GetSubFolder(utility.BaseBackupPath)
+			for _, key := range []string{firstSegBackup + utility.SentinelSuffix, firstSegBackup + "/payload",
+				firstSegBackup + "/metadata.json", firstSegBackup + "/ao_files_metadata.json", firstSegBackup + "/pax_files_metadata.json"} {
+				require.NoError(t, base.DeleteObjects(ctx, []storage.Object{storage.NewLocalObject(key, time.Time{}, 0)}))
+			}
+			if tc.remainder != "" {
+				require.NoError(t, base.PutObject(ctx, tc.remainder, strings.NewReader("")))
+			}
+			var writes atomic.Int64
+			h, err := NewDeleteHandler(ctx, preflightObservedFolder{Folder: root, writes: &writes}, DeleteArgs{Confirmed: true, Force: tc.force})
+			require.NoError(t, err)
+			target, err := h.FindTargetByName(tc.target)
+			require.NoError(t, err)
+			err = h.deleteTargetCopies(ctx, target)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Zero(t, writes.Load())
+				return
+			}
+			require.NoError(t, err)
+			clusterBase := root.GetSubFolder(utility.BaseBackupPath)
+			for cluster, want := range map[string]bool{"backup_1": false, "backup_2": true} {
+				exists, err := clusterBase.Exists(ctx, cluster+utility.SentinelSuffix)
+				require.NoError(t, err)
+				require.Equal(t, want, exists)
+			}
+			for id := 0; id < 2; id++ {
+				base := root.GetSubFolder(FormatSegmentStoragePrefix(id)).GetSubFolder(utility.BaseBackupPath)
+				for name, want := range map[string]bool{firstSegBackup: false, secondSegBackup: true} {
+					exists, err := base.Exists(ctx, name+"/payload")
+					require.NoError(t, err)
+					require.Equal(t, want, exists)
+				}
+			}
+		})
+	}
+}
+
+func TestForceDeleteRetryAfterSegmentDeletion(t *testing.T) {
+	// Complete segment 0 before injecting the error on segment 1.
+	old := viper.Get(conf.GPDeleteConcurrency)
+	viper.Set(conf.GPDeleteConcurrency, 1)
+	t.Cleanup(func() { viper.Set(conf.GPDeleteConcurrency, old) })
+	ctx := t.Context()
+	root := preflightClusterFixture(t)
+	run := func(folder storage.Folder) error {
+		t.Helper()
+		h, err := NewDeleteHandler(ctx, folder, DeleteArgs{Confirmed: true, Force: true})
+		require.NoError(t, err)
+		target, err := h.FindTargetByName("backup_1")
+		require.NoError(t, err)
+		return h.deleteTargetCopies(ctx, target)
+	}
+	checkObject := func(folder storage.Folder, key string, want bool) {
+		t.Helper()
+		exists, err := folder.Exists(ctx, key)
+		require.NoError(t, err)
+		require.Equal(t, want, exists, "%s%s", folder.GetPath(), key)
+	}
+	cluster := root.GetSubFolder(utility.BaseBackupPath)
+	seg0 := root.GetSubFolder(FormatSegmentStoragePrefix(0)).GetSubFolder(utility.BaseBackupPath)
+	seg1 := root.GetSubFolder(FormatSegmentStoragePrefix(1)).GetSubFolder(utility.BaseBackupPath)
+
+	var writes atomic.Int64
+	err := run(preflightObservedFolder{Folder: root, writes: &writes, failDeleteIn: FormatSegmentStoragePrefix(1) + "/"})
+	require.ErrorContains(t, err, "injected segment deletion failure")
+	checkObject(cluster, "backup_1"+utility.SentinelSuffix, true)
+	checkObject(seg0, firstSegBackup+utility.SentinelSuffix, false)
+	checkObject(seg0, firstSegBackup+"/payload", false)
+	checkObject(seg1, firstSegBackup+utility.SentinelSuffix, true)
+	checkObject(seg1, firstSegBackup+"/payload", true)
+
+	require.NoError(t, run(root))
+	checkObject(cluster, "backup_1"+utility.SentinelSuffix, false)
+	checkObject(cluster, "backup_2"+utility.SentinelSuffix, true)
+	for _, segment := range []storage.Folder{seg0, seg1} {
+		checkObject(segment, firstSegBackup+utility.SentinelSuffix, false)
+		checkObject(segment, firstSegBackup+"/payload", false)
+		checkObject(segment, secondSegBackup+utility.SentinelSuffix, true)
+		checkObject(segment, secondSegBackup+"/payload", true)
+	}
 }

@@ -65,6 +65,15 @@ timestamp alone cannot establish that. Reservation release remains a separate
 protocol change, not a consequence of ignoring empty directories.
 Removing a sentinel also does not protect a restore that has already read it.
 
+- Greenplum `delete target` uses each segment backup name recorded in the
+  cluster sentinel. Segment preflight checks the mapping in the selected
+  storage. Only older mappings without a name require the user-data selector,
+  which compares the entire JSON value. See `TestDeleteTargetSegmentMapping`.
+  A `--force-delete` retry may skip a selected segment with a recorded name
+  after checking for remaining sentinel versions, journal and payload. Missing
+  mappings of retained backups still block deletion. See
+  `TestDeleteTargetAlreadyAbsentSegment`.
+
 ## Storage and failure semantics
 
 - Preserve the selected destination and its prefix through wrappers. A guarantee
